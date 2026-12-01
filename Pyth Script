@@ -1,0 +1,1695 @@
+Paste this into **Maya → Script Editor → Python**.
+
+This is the **full current GUI script**, using the processing modules already saved in your E: project folder. It includes video import, character import, drag and drop, resizing, rigging, editable controls, export, and help. **The animation-quality problems are still unfinished.**
+
+```python
+"""
+Motion Studio — Maya GUI
+
+Requires these existing project modules:
+    studio.py
+    studio_plus.py
+    extract_pose.py
+    character_motion.py
+    refine_character.py
+
+Project files remain on E:.
+"""
+
+import importlib.util
+import json
+import math
+import uuid
+from pathlib import Path
+
+from PySide6 import QtCore, QtWidgets
+
+import maya.cmds as cmds
+import maya.mel as mel
+
+
+HERE = Path(
+    r"E:\Codex\Work\2026-11-29"
+    r"\animation-from-a-regular-video-is"
+    r"\outputs\video_to_maya"
+)
+
+
+def load_module(name):
+    path = HERE / (name + ".py")
+
+    if not path.is_file():
+        raise FileNotFoundError(
+            "Required Motion Studio module is missing:\n"
+            + str(path)
+        )
+
+    spec = importlib.util.spec_from_file_location(
+        "motion_" + name,
+        str(path)
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    return module
+
+
+plus = load_module("studio_plus")
+motion = load_module("character_motion")
+base = plus.base
+
+
+class CharacterDropZone(QtWidgets.QFrame):
+    def __init__(self, callback):
+        super().__init__()
+
+        self.callback = callback
+        self.setAcceptDrops(True)
+        self.setMinimumHeight(150)
+
+        self.setStyleSheet("""
+            CharacterDropZone {
+                border: 2px dashed #759afa;
+                border-radius: 12px;
+                background: #151d2d;
+            }
+        """)
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        text = base.label(
+            "Drop your character file here\n"
+            "Maya .ma / .mb · FBX · OBJ",
+            "section"
+        )
+        text.setAlignment(QtCore.Qt.AlignCenter)
+
+        layout.addWidget(text)
+
+    def file_path(self, mime):
+        urls = mime.urls() if mime.hasUrls() else []
+
+        if len(urls) != 1 or not urls[0].isLocalFile():
+            return None
+
+        path = urls[0].toLocalFile()
+
+        if Path(path).suffix.lower() in {
+            ".ma", ".mb", ".fbx", ".obj"
+        }:
+            return path
+
+        return None
+
+    def dragEnterEvent(self, event):
+        if self.file_path(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        path = self.file_path(event.mimeData())
+
+        if path:
+            event.acceptProposedAction()
+            self.callback(path)
+        else:
+            event.ignore()
+
+
+CHARACTER_HELP = """
+<h1>Animate a human character</h1>
+
+<p>
+Use a local, editable biped skeleton. Characters should be Y-up,
+facing +Z, with unit world scale. Begin in the neutral T-pose or
+A-pose used for binding.
+</p>
+
+<h2>1 · Choose motion</h2>
+
+<p>
+Extract a video in <b>Video &amp; motion</b>, or browse for an
+existing pose JSON in <b>Character pipeline</b>.
+Build animated skeleton creates a separate motion preview.
+</p>
+
+<h2>2 · Import a character</h2>
+
+<p>
+Open <b>Import character</b>. Browse for a Maya, FBX or OBJ file,
+or drop one onto the character drop zone.
+</p>
+
+<p>
+Import adds the file to the current scene in a new namespace.
+It reports whether an existing skeleton was found.
+OBJ contains geometry only.
+</p>
+
+<p>
+Select the character polygon meshes and click
+<b>Use selected meshes</b>.
+Then select just the main body and feet and click
+<b>Use selected body / feet for skeleton placement</b>.
+Other registered parts are still bound, but do not influence
+skeleton placement.
+</p>
+
+<p>
+For an unrigged biped, use <b>Auto-rig with Maya Quick Rig</b>.
+This uses Autodesk's skeleton placement and generation tools.
+Unusual meshes may need guide adjustments in the Quick Rig window.
+</p>
+
+<p>
+For an existing skeleton, select its Hips joint or a group
+containing that skeleton and click <b>Map selected skeleton</b>.
+Inspect every match. Use <b>Assign selected joint</b> to correct
+individual mappings.
+</p>
+
+<h2>3 · Capture the neutral pose</h2>
+
+<p>
+With the character in its neutral pose, click
+<b>Capture rest pose</b>.
+Changing the mapping clears the captured pose.
+Do not capture an arbitrary animation frame as the neutral pose.
+</p>
+
+<p>
+<b>Save rest mapping</b> preserves the captured pose so it can
+be loaded after reopening an animated scene. Joint names must match.
+</p>
+
+<p>
+To transfer skin weights onto clothing, select the skinned body
+first, then garment meshes, and use
+<b>Copy body weights to selected garments</b>.
+Do this in the neutral pose.
+</p>
+
+<h2>4 · Bake motion</h2>
+
+<p>
+Choose the first output frame and heading offset.
+<b>Bake motion</b> creates visible FK controls and a separate
+correction layer by default.
+</p>
+
+<p>
+Turn off the editable-output option to keep keys directly on
+the mapped joints. Existing rotation keys in the output range
+are replaced.
+</p>
+
+<p>
+A clip with missing tracking for most of a major limb is rejected,
+rather than silently leaving that limb frozen.
+</p>
+
+<p>
+Existing controllers or constraints driving the skeleton must be
+handled by your rig workflow. This tool does not automatically
+disconnect an unfamiliar rig.
+</p>
+
+<h2>5 · Refine the animation</h2>
+
+<p>
+Open <b>Edit animation</b>.
+</p>
+
+<p>
+<b>Show motion keys</b> selects BaseAnimation and opens the
+Graph Editor with its animation outliner populated.
+</p>
+
+<p>
+<b>Edit correction layer</b> selects the cleanup layer.
+Select a control and press S to add correction keys.
+</p>
+
+<p>
+Use the body-part buttons to select individual limbs.
+<b>Show joints and controls</b> enables joint X-ray.
+</p>
+
+<p>
+The body-under-clothes mask exists only in the refined sample
+scene. Its toggle restores or hides the covered body faces.
+</p>
+
+<h2>6 · Export</h2>
+
+<p>
+Select the character meshes and skeleton, then use
+<b>Export selected</b>.
+For an editable Maya export, also include the master control group.
+FBX export samples constraint-driven animation across the playback range.
+</p>
+
+<h2>Test without a model</h2>
+
+<p>
+<b>Create demo humanoid</b> builds a simple skinned character,
+maps it, and captures its neutral pose.
+Choose a pose JSON, then bake.
+</p>
+
+<h2>Current limitations</h2>
+
+<p>
+This is a human motion prototype. Single-camera depth and occluded
+limbs are estimates. Global travel, reliable foot locking, facial
+animation, fingers, quadrupeds and wings are not solved.
+</p>
+
+<p>
+Automatic skinning does not guarantee collision-free clothing.
+The current sample animation still needs artistic cleanup.
+</p>
+"""
+
+
+class CharacterStudio(plus.StudioPlus):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+        self.meshes = []
+        self.embedding_meshes = []
+        self.rest = None
+
+        old = self.tabs.widget(1)
+        self.tabs.removeTab(1)
+        old.deleteLater()
+
+        page = QtWidgets.QWidget()
+        columns = QtWidgets.QHBoxLayout(page)
+
+        left = QtWidgets.QVBoxLayout()
+        right = QtWidgets.QVBoxLayout()
+
+        self.character_splitter = QtWidgets.QSplitter(
+            QtCore.Qt.Horizontal
+        )
+        self.character_splitter.setChildrenCollapsible(False)
+        self.character_splitter.setHandleWidth(8)
+
+        for panel_layout in (left, right):
+            panel = QtWidgets.QWidget()
+            panel.setLayout(panel_layout)
+            self.character_splitter.addWidget(panel)
+
+        self.character_splitter.setSizes([550, 550])
+        columns.addWidget(self.character_splitter)
+
+        # Motion source.
+
+        pane, box = base.card(
+            "Motion source",
+            "Use the current extraction or load a saved pose JSON."
+        )
+
+        self.pose_path = QtWidgets.QLineEdit()
+        self.pose_path.setPlaceholderText(
+            "Extract motion first, or browse for pose JSON…"
+        )
+
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.pose_path)
+        row.addWidget(
+            base.button("Browse JSON", self.choose_pose)
+        )
+        box.addLayout(row)
+
+        box.addWidget(
+            base.button(
+                "Build animated skeleton",
+                lambda: self.run(self.build_source)
+            )
+        )
+
+        left.addWidget(pane)
+
+        # Character preparation.
+
+        pane, box = base.card(
+            "Character preparation",
+            "Unrigged biped or existing editable skeleton"
+        )
+
+        box.addWidget(
+            base.button(
+                "Import model · Maya / FBX / OBJ",
+                lambda: self.run(self.import_model)
+            )
+        )
+
+        box.addWidget(
+            base.button(
+                "Use selected meshes",
+                lambda: self.run(self.select_meshes)
+            )
+        )
+
+        self.mesh_label = base.label(
+            "No meshes selected.",
+            "muted"
+        )
+        box.addWidget(self.mesh_label)
+
+        box.addWidget(
+            base.button(
+                "Use selected body / feet for skeleton placement",
+                lambda: self.run(self.select_embedding)
+            )
+        )
+
+        self.embedding_label = base.label(
+            "Placement: all registered meshes. "
+            "Select the main body and feet for best results.",
+            "muted"
+        )
+        box.addWidget(self.embedding_label)
+
+        self.keep_head_rigid = QtWidgets.QCheckBox(
+            "Keep named hair, hat and eye parts rigid"
+        )
+        self.keep_head_rigid.setChecked(True)
+        box.addWidget(self.keep_head_rigid)
+
+        box.addWidget(
+            base.button(
+                "Auto-rig with Maya Quick Rig",
+                lambda: self.run(self.auto_rig),
+                True
+            )
+        )
+
+        box.addWidget(
+            base.button(
+                "Open Maya Quick Rig",
+                lambda: self.run(self.open_quick_rig)
+            )
+        )
+
+        box.addWidget(
+            base.button(
+                "Map selected skeleton",
+                lambda: self.run(self.map_selected)
+            )
+        )
+
+        box.addWidget(
+            base.button(
+                "Create demo humanoid",
+                lambda: self.run(self.demo)
+            )
+        )
+
+        box.addWidget(
+            base.button(
+                "Copy body weights to selected garments",
+                lambda: self.run(self.copy_weights)
+            )
+        )
+
+        left.addWidget(pane)
+
+        left.addWidget(
+            base.label(
+                "Quick Rig changes and skins the selected meshes. "
+                "Use an unrigged human in a neutral pose, "
+                "Y-up and facing +Z. Save your scene before rigging.",
+                "muted"
+            )
+        )
+
+        left.addStretch()
+
+        # Joint mapping.
+
+        pane, box = base.card(
+            "Joint mapping",
+            "Review every match before capturing the neutral pose."
+        )
+
+        self.table = QtWidgets.QTableWidget(
+            len(motion.PARENTS),
+            2
+        )
+        self.table.setHorizontalHeaderLabels(
+            ["Body role", "Maya joint"]
+        )
+
+        self.table.horizontalHeader().setSectionResizeMode(
+            1,
+            QtWidgets.QHeaderView.Stretch
+        )
+
+        self.table.setMinimumHeight(330)
+        self.table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectRows
+        )
+
+        for row_index, role in enumerate(motion.PARENTS):
+            item = QtWidgets.QTableWidgetItem(role)
+            item.setFlags(
+                item.flags() & ~QtCore.Qt.ItemIsEditable
+            )
+
+            self.table.setItem(row_index, 0, item)
+            self.table.setItem(
+                row_index,
+                1,
+                QtWidgets.QTableWidgetItem("")
+            )
+
+        self.table.itemChanged.connect(self.clear_rest)
+        box.addWidget(self.table)
+
+        box.addWidget(
+            base.button(
+                "Assign selected joint to highlighted role",
+                lambda: self.run(self.assign_joint)
+            )
+        )
+
+        box.addWidget(
+            base.button(
+                "Capture rest pose",
+                lambda: self.run(self.capture),
+                True
+            )
+        )
+
+        self.rest_label = base.label(
+            "Rest pose not captured.",
+            "muted"
+        )
+        box.addWidget(self.rest_label)
+
+        row = QtWidgets.QHBoxLayout()
+
+        row.addWidget(
+            base.button(
+                "Save rest mapping",
+                lambda: self.run(self.save_rest)
+            )
+        )
+
+        row.addWidget(
+            base.button(
+                "Load rest mapping",
+                lambda: self.run(self.load_rest)
+            )
+        )
+
+        box.addLayout(row)
+        right.addWidget(pane)
+
+        # Bake and export.
+
+        pane, box = base.card(
+            "Bake & export",
+            "Replaces rotation keys in the output range."
+        )
+
+        form = QtWidgets.QFormLayout()
+
+        self.first_frame = QtWidgets.QSpinBox()
+        self.first_frame.setRange(-100000, 1000000)
+        self.first_frame.setValue(1)
+
+        self.heading = QtWidgets.QDoubleSpinBox()
+        self.heading.setRange(-360, 360)
+        self.heading.setSingleStep(90)
+
+        form.addRow("First frame", self.first_frame)
+        form.addRow(
+            "Heading offset (degrees)",
+            self.heading
+        )
+
+        box.addLayout(form)
+
+        self.editable_output = QtWidgets.QCheckBox(
+            "Create visible FK controls and a correction layer"
+        )
+        self.editable_output.setChecked(True)
+        box.addWidget(self.editable_output)
+
+        box.addWidget(
+            base.button(
+                "Bake motion",
+                lambda: self.run(self.bake_target),
+                True
+            )
+        )
+
+        box.addWidget(
+            base.button(
+                "Export selected · Maya / FBX",
+                lambda: self.run(self.export_selected)
+            )
+        )
+
+        right.addWidget(pane)
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+
+        self.tabs.insertTab(
+            1,
+            scroll,
+            "Character pipeline"
+        )
+
+        help_view = self.tabs.widget(2)
+        help_view.setHtml(
+            plus.HELP.replace(
+                "It does not recover global travel, lock feet, "
+                "rig a character or retarget\n"
+                "animation. The Character pipeline tab "
+                "describes the next stage.",
+                "Global travel and foot locking are not recovered. "
+                "Continue in Character pipeline to rig and "
+                "animate a human character."
+            )
+            + CHARACTER_HELP
+        )
+
+        self.setWindowTitle(
+            "Motion Studio | Video to Character"
+        )
+
+        self.add_editing_tab()
+        self.add_import_tab()
+
+    # ---------------------------------------------------------
+    # Character import.
+    # ---------------------------------------------------------
+
+    def add_import_tab(self):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+
+        pane, box = base.card(
+            "Bring in your character",
+            "Import adds a character to the current scene. "
+            "Your source file stays unchanged."
+        )
+
+        box.addWidget(
+            CharacterDropZone(
+                lambda path: self.run(
+                    lambda: self.import_character_file(path)
+                )
+            )
+        )
+
+        box.addWidget(
+            base.button(
+                "Browse character file · Maya / FBX / OBJ",
+                lambda: self.run(self.import_model),
+                True
+            )
+        )
+
+        self.character_info = base.label(
+            "No character imported through this window yet.",
+            "muted"
+        )
+
+        box.addWidget(self.character_info)
+        layout.addWidget(pane)
+
+        pane, box = base.card(
+            "Already in Maya?",
+            "Select the character mesh or group in the "
+            "Outliner, then register it here."
+        )
+
+        box.addWidget(
+            base.button(
+                "Use selected character meshes",
+                lambda: self.run(self.select_meshes)
+            )
+        )
+
+        box.addWidget(
+            base.button(
+                "Continue to rigging & mapping",
+                self.open_character_pipeline
+            )
+        )
+
+        box.addWidget(
+            base.label(
+                "Unrigged humanoid: use Maya Quick Rig. "
+                "Existing skeleton: map its joints. "
+                "OBJ carries geometry only; texture files "
+                "must remain accessible separately.",
+                "muted"
+            )
+        )
+
+        layout.addWidget(pane)
+        layout.addStretch()
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+
+        self.tabs.insertTab(
+            1,
+            scroll,
+            "Import character"
+        )
+
+    def open_character_pipeline(self):
+        for index in range(self.tabs.count()):
+            if self.tabs.tabText(index) == "Character pipeline":
+                self.tabs.setCurrentIndex(index)
+                break
+
+    def import_model(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Import human character",
+            "",
+            "Character (*.ma *.mb *.fbx *.obj)"
+        )
+
+        if path:
+            self.import_character_file(path)
+
+    def import_character_file(self, path):
+        path = str(path)
+
+        if (
+            not Path(path).is_file()
+            or Path(path).suffix.lower()
+            not in {".ma", ".mb", ".fbx", ".obj"}
+        ):
+            raise ValueError(
+                "Choose an existing Maya, FBX or OBJ character file."
+            )
+
+        suffix = Path(path).suffix.lower()
+
+        if suffix == ".fbx":
+            cmds.loadPlugin("fbxmaya", quiet=True)
+
+        if suffix == ".obj":
+            cmds.loadPlugin("objExport", quiet=True)
+
+        nodes = cmds.file(
+            path,
+            i=True,
+            namespace="MotionChar_" + uuid.uuid4().hex[:6],
+            returnNewNodes=True,
+            executeScriptNodes=False,
+            ignoreVersion=True
+        )
+
+        meshes = cmds.ls(
+            nodes,
+            type="mesh",
+            long=True,
+            noIntermediate=True
+        ) or []
+
+        transforms = list({
+            cmds.listRelatives(
+                mesh,
+                parent=True,
+                fullPath=True
+            )[0]
+            for mesh in meshes
+        })
+
+        self.meshes = transforms
+        self.embedding_meshes = []
+
+        self.embedding_label.setText(
+            "Placement not selected · "
+            "Choose the main body and feet."
+        )
+
+        self.fill_mapping({})
+
+        self.mesh_label.setText(
+            str(len(transforms))
+            + " imported mesh transforms."
+        )
+
+        joints = cmds.ls(nodes, type="joint") or []
+
+        self.character_info.setText(
+            Path(path).name
+            + " · "
+            + str(len(transforms))
+            + " mesh parts · "
+            + str(len(joints))
+            + " joints. "
+            + (
+                "Existing skeleton detected: "
+                "continue to joint mapping."
+                if joints
+                else
+                "No skeleton detected: continue to Quick Rig."
+            )
+        )
+
+        if transforms:
+            cmds.select(transforms)
+
+        self.status.setText(
+            "Character imported · Use its skeleton or "
+            "run Quick Rig on unrigged meshes."
+        )
+
+    def select_meshes(self):
+        selected = cmds.ls(
+            selection=True,
+            long=True,
+            objectsOnly=True
+        ) or []
+
+        shapes = cmds.ls(
+            selected,
+            dag=True,
+            type="mesh",
+            long=True,
+            noIntermediate=True
+        ) or []
+
+        self.meshes = list({
+            cmds.listRelatives(
+                shape,
+                parent=True,
+                fullPath=True
+            )[0]
+            for shape in shapes
+        })
+
+        if not self.meshes:
+            raise ValueError(
+                "Select the character polygon meshes or their group."
+            )
+
+        self.mesh_label.setText(
+            str(len(self.meshes))
+            + " mesh transforms selected."
+        )
+
+    def select_embedding(self):
+        selected = cmds.ls(
+            selection=True,
+            long=True,
+            objectsOnly=True
+        ) or []
+
+        shapes = cmds.ls(
+            selected,
+            dag=True,
+            type="mesh",
+            long=True,
+            noIntermediate=True
+        ) or []
+
+        if not shapes:
+            raise ValueError(
+                "Select the main body and feet meshes "
+                "for skeleton placement."
+            )
+
+        self.embedding_meshes = list(set(shapes))
+
+        self.embedding_label.setText(
+            "Placement: "
+            + str(len(self.embedding_meshes))
+            + " mesh shapes."
+        )
+
+    # ---------------------------------------------------------
+    # Rigging and mapping.
+    # ---------------------------------------------------------
+
+    def open_quick_rig(self):
+        from maya.app.quickRig import quickRigUI
+        quickRigUI.OpenQuickRigUI()
+
+    def auto_rig(self):
+        if not self.meshes:
+            self.select_meshes()
+
+        _, mapping, report = motion.quick_rig(
+            self.meshes,
+            self.embedding_meshes,
+            self.keep_head_rigid.isChecked()
+        )
+
+        self.fill_mapping(mapping)
+        self.capture()
+
+        self.status.setText(
+            "Quick Rig completed · "
+            + str(len(report["skins"]))
+            + " skinned parts; "
+            + str(len(report["attachments"]))
+            + " rigid props. Rest pose captured."
+        )
+
+    def clear_rest(self, *_):
+        self.rest = None
+
+        if hasattr(self, "rest_label"):
+            self.rest_label.setText(
+                "Mapping changed · Capture the neutral pose again."
+            )
+
+    def fill_mapping(self, mapping):
+        self.table.blockSignals(True)
+
+        for row_index, role in enumerate(motion.PARENTS):
+            path = mapping.get(role, "")
+            item = self.table.item(row_index, 1)
+
+            item.setText(path.split("|")[-1])
+            item.setToolTip(path)
+            item.setData(QtCore.Qt.UserRole, path)
+
+        self.table.blockSignals(False)
+        self.clear_rest()
+
+    def get_mapping(self):
+        mapping = {}
+
+        for row_index in range(self.table.rowCount()):
+            item = self.table.item(row_index, 1)
+            text = item.text().strip()
+            stored = item.data(QtCore.Qt.UserRole) or ""
+
+            if text:
+                role = self.table.item(row_index, 0).text()
+
+                mapping[role] = (
+                    stored
+                    if text == stored.split("|")[-1]
+                    else text
+                )
+
+        return mapping
+
+    def map_selected(self):
+        selected = cmds.ls(
+            selection=True,
+            long=True
+        ) or []
+
+        if len(selected) != 1:
+            raise ValueError(
+                "Select one Hips joint or one "
+                "character skeleton group."
+            )
+
+        mapping = motion.mapping_from_root(selected[0])
+        self.fill_mapping(mapping)
+
+        self.status.setText(
+            "Matched "
+            + str(len(mapping))
+            + " roles · Review and correct the mapping."
+        )
+
+    def assign_joint(self):
+        row_index = self.table.currentRow()
+
+        selected = cmds.ls(
+            selection=True,
+            long=True,
+            type="joint"
+        ) or []
+
+        if row_index < 0 or len(selected) != 1:
+            raise ValueError(
+                "Highlight a body role and select "
+                "exactly one joint in Maya."
+            )
+
+        self.table.item(row_index, 1).setText(selected[0])
+
+    def capture(self):
+        self.rest = motion.capture_rest(
+            self.get_mapping()
+        )
+
+        self.rest_label.setText(
+            "Neutral pose captured · "
+            + str(len(self.rest))
+            + " joints ready."
+        )
+
+    def save_rest(self):
+        if not self.rest:
+            raise ValueError(
+                "Capture a neutral rest pose first."
+            )
+
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Save rest mapping",
+            str(HERE.parent / "motion/rest_mapping.json"),
+            "Rest mapping (*.json)"
+        )
+
+        if not path:
+            return
+
+        if not path.lower().endswith(".json"):
+            path += ".json"
+
+        Path(path).write_text(
+            json.dumps(self.rest, indent=2),
+            encoding="utf-8"
+        )
+
+        self.status.setText(
+            "Saved captured rest mapping."
+        )
+
+    def load_rest(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Load rest mapping",
+            "",
+            "Rest mapping (*.json)"
+        )
+
+        if not path:
+            return
+
+        data = json.loads(
+            Path(path).read_text(encoding="utf-8")
+        )
+
+        mapping = {
+            role: value["node"]
+            for role, value in data.items()
+        }
+
+        motion.capture_rest(mapping)
+
+        required_fields = [
+            "matrix",
+            "position",
+            "translation",
+            "rotation"
+        ]
+
+        if any(
+            not all(key in value for key in required_fields)
+            for value in data.values()
+        ):
+            raise ValueError(
+                "Invalid captured rest mapping."
+            )
+
+        self.fill_mapping(mapping)
+        self.rest = data
+
+        self.rest_label.setText(
+            "Saved neutral pose loaded · "
+            + str(len(data))
+            + " joints ready."
+        )
+
+    def copy_weights(self):
+        selected = cmds.ls(
+            selection=True,
+            long=True,
+            objectsOnly=True
+        ) or []
+
+        if len(selected) < 2:
+            raise ValueError(
+                "Select the skinned body first, then garment "
+                "meshes. Use the neutral pose."
+            )
+
+        count = motion.copy_body_weights(
+            selected[0],
+            selected[1:]
+        )
+
+        self.status.setText(
+            "Copied body weights to "
+            + str(count)
+            + " garment meshes."
+        )
+
+    def demo(self):
+        _, mapping, mesh = motion.create_demo()
+
+        self.meshes = [mesh]
+        self.mesh_label.setText(
+            "Demo humanoid · skinned test mesh"
+        )
+
+        self.fill_mapping(mapping)
+        self.capture()
+
+        cmds.viewFit()
+
+        self.status.setText(
+            "Demo ready · Choose motion and bake."
+        )
+
+    # ---------------------------------------------------------
+    # Motion source and baking.
+    # ---------------------------------------------------------
+
+    def choose_pose(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Choose motion",
+            "",
+            "Pose JSON (*.json)"
+        )
+
+        if path:
+            self.pose_path.setText(path)
+
+    def get_pose(self):
+        path = self.pose_path.text().strip()
+
+        if not path and self.output:
+            path = str(self.output)
+
+        if not path:
+            raise ValueError(
+                "Extract motion first or choose a pose JSON."
+            )
+
+        motion.load_pose(path)
+        return path
+
+    def worker_finished(self, code, status):
+        super().worker_finished(code, status)
+
+        if (
+            code == 0
+            and self.output
+            and hasattr(self, "pose_path")
+        ):
+            self.pose_path.setText(str(self.output))
+
+    def build_source(self):
+        group, _, report = motion.create_preview(
+            self.get_pose()
+        )
+
+        self.status.setText(
+            "Created "
+            + group
+            + " · "
+            + str(report["frames"])
+            + " frames."
+        )
+
+    def bake_target(self):
+        if not self.rest:
+            raise ValueError(
+                "Map the skeleton and capture its "
+                "neutral rest pose first."
+            )
+
+        path = self.get_pose()
+
+        if (
+            self.editable_output.isChecked()
+            and cmds.objExists("MS_MASTER_CTRL")
+        ):
+            raise ValueError(
+                "Motion Studio controls already exist. "
+                "Use Edit animation to refine them; "
+                "start a new scene for a different character."
+            )
+
+        data = motion.load_pose(path)
+
+        important_landmarks = [
+            "left_elbow",
+            "right_elbow",
+            "left_wrist",
+            "right_wrist",
+            "left_knee",
+            "right_knee",
+            "left_ankle",
+            "right_ankle"
+        ]
+
+        missing = []
+
+        for name in important_landmarks:
+            landmark_index = data["names"].index(name)
+
+            missing_count = sum(
+                row["points"][landmark_index] is None
+                for row in data["frames"]
+            )
+
+            if missing_count > len(data["frames"]) * 0.5:
+                missing.append(name)
+
+        if missing:
+            raise ValueError(
+                "Tracking is missing for most of this clip: "
+                + ", ".join(missing)
+                + ". Use a clearer clip with both sides visible. "
+                "Baking would leave these limbs frozen."
+            )
+
+        progress = QtWidgets.QProgressDialog(
+            "Baking human motion…",
+            "Cancel",
+            0,
+            100,
+            self
+        )
+
+        progress.setWindowModality(
+            QtCore.Qt.WindowModal
+        )
+        progress.setMinimumDuration(0)
+
+        def update(done, total):
+            progress.setValue(
+                int(done * 100 / total)
+            )
+            QtWidgets.QApplication.processEvents()
+
+            if progress.wasCanceled():
+                raise RuntimeError(
+                    "Bake cancelled; changes restored."
+                )
+
+        try:
+            report = motion.bake(
+                path,
+                self.rest,
+                self.first_frame.value(),
+                self.heading.value(),
+                update
+            )
+        finally:
+            progress.close()
+
+        if self.editable_output.isChecked():
+            refine = load_module("refine_character")
+
+            _, controls, _, _ = refine.build_controls(
+                self.rest,
+                int(report["start"]),
+                math.ceil(report["end"]),
+                key_step=2
+            )
+
+            refine.make_correction_layer(
+                list(controls.values())
+            )
+            refine.show_animation_controls()
+
+            self.status.setText(
+                "Baked motion onto "
+                + str(len(controls))
+                + " visible FK controls. "
+                "Use Edit animation for keys and corrections."
+            )
+            return
+
+        self.status.setText(
+            "Baked "
+            + str(report["frames"])
+            + " frames · "
+            + str(report["held_joint_samples"])
+            + " joint samples held for missing tracking."
+        )
+
+        cmds.select(self.rest["Hips"]["node"])
+
+    # ---------------------------------------------------------
+    # Animation editing.
+    # ---------------------------------------------------------
+
+    def add_editing_tab(self):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+
+        pane, box = base.card(
+            "Refine your animation",
+            "Select controls, inspect motion keys, "
+            "or add separate correction keys."
+        )
+
+        box.addWidget(
+            base.label(
+                "BaseAnimation contains the imported motion. "
+                "Animator Corrections lets you add cleanup keys "
+                "without changing the base curves.",
+                "muted"
+            )
+        )
+
+        row = QtWidgets.QHBoxLayout()
+
+        row.addWidget(
+            base.button(
+                "Show motion keys",
+                lambda: self.run(
+                    lambda: self.edit_controls(False)
+                ),
+                True
+            )
+        )
+
+        row.addWidget(
+            base.button(
+                "Edit correction layer",
+                lambda: self.run(
+                    lambda: self.edit_controls(True)
+                )
+            )
+        )
+
+        box.addLayout(row)
+
+        groups = [
+            ("All controls", None),
+            ("Pelvis", ["Hips"]),
+            (
+                "Torso",
+                [
+                    "Spine", "Spine1", "Spine2",
+                    "Chest", "Neck", "Head"
+                ]
+            ),
+            (
+                "Left arm",
+                [
+                    "LeftShoulder",
+                    "LeftArm",
+                    "LeftForeArm",
+                    "LeftHand"
+                ]
+            ),
+            (
+                "Right arm",
+                [
+                    "RightShoulder",
+                    "RightArm",
+                    "RightForeArm",
+                    "RightHand"
+                ]
+            ),
+            (
+                "Left leg",
+                [
+                    "LeftUpLeg",
+                    "LeftLeg",
+                    "LeftFoot",
+                    "LeftToeBase"
+                ]
+            ),
+            (
+                "Right leg",
+                [
+                    "RightUpLeg",
+                    "RightLeg",
+                    "RightFoot",
+                    "RightToeBase"
+                ]
+            )
+        ]
+
+        grid = QtWidgets.QGridLayout()
+
+        for index, (title, roles) in enumerate(groups):
+            grid.addWidget(
+                base.button(
+                    title,
+                    lambda checked=False, r=roles: self.run(
+                        lambda: self.select_controls(r)
+                    )
+                ),
+                index // 2,
+                index % 2
+            )
+
+        box.addLayout(grid)
+
+        box.addWidget(
+            base.button(
+                "Open full-size Graph Editor",
+                lambda: self.run(self.open_keys)
+            )
+        )
+
+        box.addWidget(
+            base.button(
+                "Show joints and controls through mesh",
+                lambda: self.run(self.show_rig)
+            )
+        )
+
+        layout.addWidget(pane)
+
+        pane, box = base.card(
+            "Clothing & skin cleanup",
+            "Work on the selected mesh, or inspect the "
+            "reversible body-under-clothes mask."
+        )
+
+        box.addWidget(
+            base.button(
+                "Paint skin weights on selected mesh",
+                lambda: self.run(self.paint_skin)
+            )
+        )
+
+        box.addWidget(
+            base.button(
+                "Toggle body-under-clothes mask",
+                lambda: self.run(self.toggle_body_mask)
+            )
+        )
+
+        box.addWidget(
+            base.label(
+                "The mask only exists in the refined sample "
+                "scene. Disabling it restores the covered body "
+                "faces. Automatic skinning does not guarantee "
+                "collision-free clothing.",
+                "muted"
+            )
+        )
+
+        layout.addWidget(pane)
+        layout.addStretch()
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+
+        self.tabs.insertTab(
+            2,
+            scroll,
+            "Edit animation"
+        )
+
+    def select_controls(self, roles=None):
+        if not cmds.objExists("MS_ANIMATION_CONTROLS"):
+            raise ValueError(
+                "Open a scene containing Motion Studio "
+                "animator controls first."
+            )
+
+        controls = cmds.sets(
+            "MS_ANIMATION_CONTROLS",
+            q=True
+        ) or []
+
+        if roles is not None:
+            wanted = [
+                "MS_" + role + "_CTRL"
+                for role in roles
+            ]
+            controls = [
+                control
+                for control in controls
+                if control in wanted
+            ]
+
+        cmds.select(controls, replace=True)
+
+        self.status.setText(
+            "Selected "
+            + str(len(controls))
+            + " animator controls."
+        )
+
+    def edit_controls(self, corrections=False):
+        self.select_controls()
+
+        if not cmds.objExists("BaseAnimation"):
+            raise ValueError(
+                "This scene has no animation layers."
+            )
+
+        layer = (
+            "MS_Animator_Corrections"
+            if corrections
+            else "BaseAnimation"
+        )
+
+        if not cmds.objExists(layer):
+            raise ValueError(
+                "This scene has no correction layer."
+            )
+
+        for item in cmds.ls(type="animLayer"):
+            cmds.animLayer(
+                item,
+                e=True,
+                selected=item == layer,
+                preferred=item == layer
+            )
+
+        self.open_keys()
+
+        self.status.setText(
+            "Editing "
+            + layer
+            + (
+                " · Add cleanup keys with S."
+                if corrections
+                else " · Imported motion curves are visible."
+            )
+        )
+
+    def open_keys(self):
+        load_module("refine_character").open_key_editor()
+
+    def show_rig(self):
+        for panel in cmds.getPanel(type="modelPanel"):
+            cmds.modelEditor(
+                panel,
+                e=True,
+                joints=True,
+                jointXray=True,
+                nurbsCurves=True
+            )
+
+        if cmds.objExists("MS_MASTER_CTRL"):
+            cmds.setAttr(
+                "MS_MASTER_CTRL.visibility",
+                True
+            )
+
+        self.status.setText(
+            "Joints and animator controls are visible."
+        )
+
+    def paint_skin(self):
+        selected = cmds.ls(
+            selection=True,
+            long=True,
+            objectsOnly=True
+        ) or []
+
+        if (
+            len(selected) != 1
+            or not cmds.ls(
+                selected,
+                dag=True,
+                type="mesh"
+            )
+        ):
+            raise ValueError(
+                "Select one skinned mesh in Maya, "
+                "then click Paint skin weights."
+            )
+
+        mel.eval("ArtPaintSkinWeightsTool;")
+
+    def toggle_body_mask(self):
+        node = "MS_BodyUnderClothesMask"
+
+        if not cmds.objExists(node):
+            raise ValueError(
+                "This scene has no Motion Studio body mask."
+            )
+
+        value = cmds.getAttr(node + ".nodeState")
+
+        cmds.setAttr(
+            node + ".nodeState",
+            0 if value else 1
+        )
+
+        self.status.setText(
+            "Covered body faces "
+            + ("hidden." if value else "restored.")
+        )
+
+    # ---------------------------------------------------------
+    # Export.
+    # ---------------------------------------------------------
+
+    def export_selected(self):
+        if not cmds.ls(selection=True):
+            raise ValueError(
+                "Select the character group, "
+                "including its mesh and skeleton."
+            )
+
+        path, chosen = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Export selected character",
+            str(HERE.parent / "motion/character_export.ma"),
+            "Maya ASCII (*.ma);;FBX (*.fbx)"
+        )
+
+        if not path:
+            return
+
+        suffix = ".fbx" if "FBX" in chosen else ".ma"
+
+        if Path(path).suffix.lower() != suffix:
+            path += suffix
+
+        if suffix == ".fbx":
+            cmds.loadPlugin("fbxmaya", quiet=True)
+            self.export_fbx(path)
+        else:
+            cmds.file(
+                path,
+                force=True,
+                type="mayaAscii",
+                exportSelected=True
+            )
+
+        self.status.setText(
+            "Exported " + path
+        )
+
+    def export_fbx(self, path):
+        pushed = bool(
+            mel.eval('exists "FBXPushSettings"')
+        )
+
+        if pushed:
+            mel.eval("FBXPushSettings;")
+
+        try:
+            start = math.floor(
+                cmds.playbackOptions(
+                    q=True,
+                    minTime=True
+                )
+            )
+
+            end = math.ceil(
+                cmds.playbackOptions(
+                    q=True,
+                    maxTime=True
+                )
+            )
+
+            mel.eval(
+                "FBXExportBakeComplexAnimation -v true;"
+            )
+
+            mel.eval(
+                "FBXExportBakeComplexStart -v "
+                + str(start)
+                + ";"
+            )
+
+            mel.eval(
+                "FBXExportBakeComplexEnd -v "
+                + str(end)
+                + ";"
+            )
+
+            mel.eval(
+                "FBXExportBakeComplexStep -v 1;"
+            )
+
+            cmds.file(
+                str(path),
+                force=True,
+                options="v=0;",
+                type="FBX export",
+                exportSelected=True
+            )
+
+        finally:
+            if pushed:
+                mel.eval("FBXPopSettings;")
+
+    # ---------------------------------------------------------
+    # Shared action handler.
+    # ---------------------------------------------------------
+
+    def run(self, action):
+        if self.busy():
+            self.status.setText(
+                "Finish or cancel the current video job first."
+            )
+            return
+
+        try:
+            action()
+
+        except Exception as error:
+            self.log.appendPlainText(str(error))
+            self.status.setText(str(error))
+
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Motion Studio",
+                str(error)
+            )
+
+
+def show():
+    global motion_studio_window
+
+    old = globals().get("motion_studio_window")
+
+    if old is not None:
+        try:
+            if not old.close():
+                return old
+        except RuntimeError:
+            pass
+
+    parent = base.wrapInstance(
+        int(base.omui.MQtUtil.mainWindow()),
+        QtWidgets.QWidget
+    )
+
+    motion_studio_window = CharacterStudio(parent)
+    motion_studio_window.show()
+
+    return motion_studio_window
+
+
+motion_studio_window = show()
+```
