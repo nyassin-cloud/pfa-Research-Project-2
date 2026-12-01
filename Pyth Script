@@ -1,7 +1,3 @@
-Paste this into **Maya → Script Editor → Python**.
-
-This is the **full current GUI script**, using the processing modules already saved in your E: project folder. It includes video import, character import, drag and drop, resizing, rigging, editable controls, export, and help. **The animation-quality problems are still unfinished.**
-
 ```python
 """
 Motion Studio — Maya GUI
